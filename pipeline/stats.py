@@ -865,6 +865,37 @@ def build_player_game_logs(con: duckdb.DuckDBPyConnection, season: int) -> None:
     )
 
 
+def one_row_per_player(con: duckdb.DuckDBPyConnection, table: str) -> None:
+    """
+    Keep one row per player_id in `table`, the one with the most games, then
+    minutes, and report the players that had more. stats.nba.com sometimes
+    lists a player who just played twice for a few hours (#84, #106, #118);
+    joining five responses on player_id multiplies those rows, and dropping
+    them all would leave the player out of player_season_stats
+    """
+    dupes = con.execute(
+        f"SELECT player_id, count(*) FROM {table} GROUP BY ALL HAVING count(*) > 1"
+    ).fetchall()
+    if not dupes:
+        return
+    report(
+        f"stats {table}: players listed more than once (player_id, rows): "
+        f"{dupes[:5]}; kept the row with the most games"
+    )
+    cols = {
+        c[0]
+        for c in con.execute(f"SELECT column_name FROM (DESCRIBE {table})").fetchall()
+    }
+    order = [f"{c} DESC NULLS LAST" for c in ("gp", "min") if c in cols]
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE {table} AS FROM {table}
+        QUALIFY row_number() OVER (
+            PARTITION BY player_id {"ORDER BY " + ", ".join(order) if order else ""}) = 1
+        """
+    )
+
+
 def build_player_season_stats(con: duckdb.DuckDBPyConnection, season: int) -> None:
     parts = []
     for name in SEASON_TYPES:
@@ -873,6 +904,8 @@ def build_player_season_stats(con: duckdb.DuckDBPyConnection, season: int) -> No
         ]
         if not count(con, tables[0]):
             continue
+        for table in tables:
+            one_row_per_player(con, table)
         joined = f"ps_{name}"
         join_raw(con, tables, ["player_id"], joined)
         rest = normalized(con, joined, {"player_id", "college"})

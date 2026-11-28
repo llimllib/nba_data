@@ -11,7 +11,7 @@ from nba_api.stats.endpoints import (
 )
 
 from pipeline import stats
-from pipeline.output import dataset_path
+from pipeline.output import DROPPED_ENV, dataset_path
 
 BOS = 1610612738
 NYK = 1610612752
@@ -423,6 +423,43 @@ def test_duplicate_key_fails(tmp_path):
     logs = player_logs()
     write_raw(tmp_path, player_game_logs_base=response(PGL, logs + logs[:1]))
     with pytest.raises(ValueError, match="duplicate"):
+        stats.build_season(tmp_path, 2026)
+
+
+def duplicated_player_stats():
+    """player 1 listed twice in the base and defense responses, as in #118"""
+    resps = season_stats()
+    base = resps["base"]["resultSets"][0]["rowSet"]
+    base.insert(0, [1, "A", BOS, 9, 280.0, 180, 1])
+    defense = resps["defense"]["resultSets"][0]["rowSet"]
+    defense.insert(0, [1, 9, 0.1, 0.1])
+    return {f"player_stats_regular_season_{m}": r for m, r in resps.items()}
+
+
+def test_player_listed_twice_keeps_one_row(tmp_path, monkeypatch):
+    dropped = tmp_path / "dropped.txt"
+    monkeypatch.setenv(DROPPED_ENV, str(dropped))
+    write_raw(tmp_path, **duplicated_player_stats())
+    assert stats.build_season(tmp_path, 2026)
+    rows = [
+        r
+        for r in read(tmp_path, "player_season_stats")
+        if r["season_type"] == "regular_season"
+    ]
+    assert sorted(r["player_id"] for r in rows) == ["1", "2"]
+    a = next(r for r in rows if r["player_id"] == "1")
+    # the row with the most games, from each response
+    assert a["gp"] == 10 and a["pts"] == 200 and a["def_ws_raw"] == 0.2987
+    problems = dropped.read_text()
+    assert "ps_regular_season_base" in problems
+    assert "ps_regular_season_defense" in problems
+    assert "[(1, 2)]" in problems
+
+
+def test_player_listed_twice_fails_without_dropped_file(tmp_path, monkeypatch):
+    monkeypatch.delenv(DROPPED_ENV, raising=False)
+    write_raw(tmp_path, **duplicated_player_stats())
+    with pytest.raises(ValueError, match="listed more than once"):
         stats.build_season(tmp_path, 2026)
 
 
