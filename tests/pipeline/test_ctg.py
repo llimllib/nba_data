@@ -356,7 +356,7 @@ def test_a_bad_page_writes_nothing(tmp_path):
 
 def fetcher_with(monkeypatch, *results):
     """a Fetcher whose responses are `results` in turn (an exception is raised)"""
-    fetcher = ctg.Fetcher(delay=0)
+    fetcher = ctg.Fetcher(delay=0, sleep=lambda s: None)
     pending = list(results)
 
     def fetch(path):
@@ -369,12 +369,35 @@ def fetcher_with(monkeypatch, *results):
     return fetcher
 
 
-def test_fetcher_retries_a_truncated_response_once(monkeypatch):
+def http_error(code):
+    return urllib.error.HTTPError("u", code, "x", Message(), io.BytesIO())
+
+
+def test_fetcher_retries_a_truncated_response(monkeypatch):
     truncated = http.client.IncompleteRead(b"x", 10)
     assert fetcher_with(monkeypatch, truncated, "ok").get("/a") == "ok"
+    assert fetcher_with(monkeypatch, truncated, truncated, "ok").get("/a") == "ok"
     with pytest.raises(http.client.IncompleteRead):
-        fetcher_with(monkeypatch, truncated, truncated).get("/a")
-    # HTTP errors aren't retried
-    error = urllib.error.HTTPError("u", 500, "x", Message(), io.BytesIO())
+        fetcher_with(monkeypatch, truncated, truncated, truncated, "ok").get("/a")
+
+
+def test_fetcher_retries_server_errors(monkeypatch):
+    assert fetcher_with(monkeypatch, http_error(500), "ok").get("/a") == "ok"
+    assert fetcher_with(monkeypatch, http_error(503), "ok").get("/a") == "ok"
     with pytest.raises(urllib.error.HTTPError):
-        fetcher_with(monkeypatch, error, "ok").get("/a")
+        fetcher_with(
+            monkeypatch, http_error(500), http_error(502), http_error(500), "ok"
+        ).get("/a")
+
+
+def test_fetcher_does_not_retry_client_errors(monkeypatch):
+    with pytest.raises(urllib.error.HTTPError):
+        fetcher_with(monkeypatch, http_error(404), "ok").get("/a")
+
+
+def test_fetcher_waits_between_retries(monkeypatch):
+    slept = []
+    fetcher = fetcher_with(monkeypatch, http_error(500), "ok")
+    fetcher.sleep = slept.append
+    assert fetcher.get("/a") == "ok"
+    assert slept == [ctg.Fetcher.RETRY_DELAY]

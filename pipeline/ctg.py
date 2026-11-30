@@ -310,8 +310,12 @@ class Pages(Protocol):
 class Fetcher:
     """
     Fetches pages no faster than one per REQUEST_DELAY seconds. A dropped or
-    truncated response is retried once
+    truncated response, or a server error (5xx), is retried, up to ATTEMPTS
+    tries in all, RETRY_DELAY seconds apart; a client error (4xx) isn't
     """
+
+    ATTEMPTS = 3
+    RETRY_DELAY = 30
 
     def __init__(self, delay: float = REQUEST_DELAY, sleep=time.sleep, clock=time.time):
         self.delay = delay
@@ -320,13 +324,17 @@ class Fetcher:
         self.last = 0.0
 
     def get(self, path: str) -> str:
-        try:
-            return self.fetch(path)
-        except (http.client.IncompleteRead, urllib.error.URLError) as e:
-            if isinstance(e, urllib.error.HTTPError):
-                raise
-            print(f"ctg: {e!r}; retrying", flush=True)
-            return self.fetch(path)
+        for attempt in range(1, self.ATTEMPTS + 1):
+            try:
+                return self.fetch(path)
+            except (http.client.IncompleteRead, urllib.error.URLError) as e:
+                if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+                    raise
+                if attempt == self.ATTEMPTS:
+                    raise
+                print(f"ctg: {e!r}; retrying", flush=True)
+                self.sleep(self.RETRY_DELAY)
+        raise AssertionError("unreachable")
 
     def fetch(self, path: str) -> str:
         wait = self.last + self.delay - self.clock()
