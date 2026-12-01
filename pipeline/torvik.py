@@ -12,8 +12,8 @@ results as they were after each day's games, one row per team per day.
 
 usage: python -m pipeline.torvik [--out out] [--season 2026 ...] [--no-fetch]
 
-A past season's backfill is about 166 requests (2 seconds apart) for the
-daily ratings, and 2 for the season's CSVs.
+A past season's backfill is 3 requests: the daily ratings' bundle and the
+season's 2 CSVs.
 
 The CSVs are at /<season>_team_results.csv and /<season>_fffinal.csv, named
 by the season's end year like our seasons, from 2008 on. The current
@@ -25,18 +25,26 @@ skipped. Every CSV is kept, gzipped, under the date it was fetched:
 
 and a season is built from its latest files, whose date is `as_of_date`.
 
-The daily ratings come from torvik's time machine, a gzipped JSON snapshot
-of the team results per day at
-/timemachine/team_results/<yyyymmdd>_team_results.json.gz, from 2010 on.
-Each is fetched once, up to yesterday's, and kept as served:
+The daily ratings come from torvik's time machine: a snapshot of the team
+results per day, from 2010 on. Torvik serves them as one zipped CSV per
+season, /timemachine/bundles/<season>_team_results_daily.zip, with a date
+column before the team results' 45 (the current season's is rebuilt
+nightly). It's fetched when the season is missing a day up to yesterday's,
+and each missing day's rows are kept as served, under the CSV's header:
 
-    ncaam/raw/torvik/<season>/daily/<date>.json.gz
+    ncaam/raw/torvik/<season>/daily/<date>.csv.gz
 
-A snapshot is published the next afternoon. Days without one (before the
-season, after the title game, gaps) are a 404, recorded in missing.txt in
-that directory once they're a few days old, so they aren't requested again.
-So are the few that are corrupt (gzip that fails its CRC check), unlike a
-response that isn't gzip at all (torvik's bot check), which fails the run.
+A day is saved once and never refetched, though the current season's
+bundle can revise past days a little (a late game, its ratings recomputed).
+Until December 2026 torvik served each day as its own gzipped JSON, a list
+of rows of the same 45 values, rounded less (the bundle has 4 decimals);
+those files are kept as they were, as <date>.json.gz.
+
+A bundle has no rows for a day without a snapshot (before the season, after
+the title game, gaps), which is recorded in missing.txt in that directory
+once it's a few days old, so it isn't looked for again; so were the 404s
+and the few corrupt files (gzip that failed its CRC check) of the per-day
+JSON. A response that isn't a zip (torvik's bot check) fails the run.
 Snapshots name teams as they were named then, so they're mapped to the
 current names the CSVs use, from torvik_names.csv. After the title game
 some seasons' snapshots switch to the next season's preseason projections;
@@ -63,6 +71,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -77,6 +86,8 @@ BASE_URL = "https://barttorvik.com"
 USER_AGENT = "nba_data (https://github.com/llimllib/nba_data)"
 # torvik doesn't publish a limit; be polite
 REQUEST_DELAY = 2
+# tries of a request that's dropped or truncated
+ATTEMPTS = 4
 RAW_DIR = Path("ncaam/raw/torvik")
 OUT_DIR = Path("ncaam/torvik")
 FIRST_SEASON = 2008
@@ -212,10 +223,24 @@ FOUR_FACTORS = [
 SPECS = {"team_results": TEAM_RESULTS, "fffinal": FOUR_FACTORS}
 
 # the time machine: a snapshot of the team results for every day of the
-# season, from 2010, as gzipped JSON
+# season, from 2010, in one zipped CSV per season
 DAILY_DATASET = "torvik_ratings_daily"
 FIRST_DAILY_SEASON = 2010
-# the days that were a 404, one per line, in the season's daily directory
+# the bundle's header: the date (yyyymmdd), then the team results' columns
+BUNDLE_HEADER = [
+    "date", "rank", "team", "conf", "record", "adjoe", "oe_rk", "adjde",
+    "de_rk", "barthag", "barthag_rk", "proj_w", "proj_l", "pro_con_w",
+    "pro_con_l", "con_rec", "sos", "ncsos", "consos", "proj_sos",
+    "proj_ncsos", "proj_consos", "elite_sos", "elite_ncsos", "opp_oe",
+    "opp_de", "opp_proj_oe", "opp_proj_de", "con_adj_oe", "con_adj_de",
+    "qual_o", "qual_d", "qual_barthag", "qual_games", "fun", "con_pf",
+    "con_pa", "con_poss", "con_oe", "con_de", "con_sos_remain",
+    "conf_win_pct", "wab", "wab_rk", "fun_rk", "adjt",
+]  # fmt: skip
+ZIP_MAGIC = b"PK\x03\x04"
+# the days without a snapshot, one per line with why ("absent" from the
+# bundle; "404" or "corrupt" from the old per-day files), in the season's
+# daily directory
 MISSING = "missing.txt"
 # how old a 404's day must be before it's recorded as missing
 RECHECK_DAYS = 3
@@ -373,19 +398,78 @@ def parse_daily(data: bytes, season: int, day: date) -> list[dict]:
         raise ValueError(f"{label}: expected a list of rows")
     # as the CSV has them: "37-3", 26.0 for 26, no nulls
     text = [["" if v is None else str(v) for v in r] for r in rows]
+    return snapshot_rows(text, season, day, label)
+
+
+def snapshot_rows(
+    rows: list[list[str]], season: int, day: date, label: str
+) -> list[dict]:
+    """a snapshot's rows of the team results' 45 values, parsed"""
     names = current_names()
     return [
         r | {"date": day, "team": names.get(r["team"], r["team"])}
-        for r in parse_rows(text, "team_results", season, label)
+        for r in parse_rows(rows, "team_results", season, label)
     ]
+
+
+def parse_day(text: str, season: int, day: date) -> list[dict]:
+    """
+    One row per team from a day's rows of a bundle, under its header.
+    Raises ValueError if they aren't as expected
+    """
+    label = f"torvik {season} daily {day}"
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows or rows[0] != BUNDLE_HEADER:
+        first = text[:200].strip().replace("\n", " ")
+        raise ValueError(f"{label}: unexpected header; the file starts {first!r}")
+    stamp = f"{day:%Y%m%d}"
+    dates = {r[0] for r in rows[1:] if r}
+    if dates - {stamp}:
+        raise ValueError(f"{label}: rows for other days: {sorted(dates - {stamp})}")
+    return snapshot_rows([r[1:] for r in rows[1:]], season, day, label)
+
+
+def split_bundle(data: bytes, season: int) -> dict[date, str]:
+    """
+    A season's bundle -> each day's rows, as served, under the header.
+    Raises ValueError if it isn't a zipped CSV with the expected header
+    """
+    label = f"torvik {season} bundle"
+    if not data.startswith(ZIP_MAGIC):
+        first = data[:200].decode("utf-8", "replace").strip().replace("\n", " ")
+        raise ValueError(f"{label}: not a zip; starts {first!r}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = zf.namelist()
+            if len(names) != 1:
+                raise ValueError(f"{label}: expected one file, got {names}")
+            text = zf.read(names[0]).decode("utf-8")
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"{label}: bad zip ({e})") from e
+    lines = text.splitlines(keepends=True)
+    if not lines or next(csv.reader(lines[:1])) != BUNDLE_HEADER:
+        raise ValueError(f"{label}: unexpected header {lines[:1]!r}")
+    days: dict[date, list[str]] = {}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        stamp = line.split(",", 1)[0]
+        try:
+            if len(stamp) != 8:
+                raise ValueError(stamp)
+            day = date(int(stamp[:4]), int(stamp[4:6]), int(stamp[6:]))
+        except ValueError as e:
+            raise ValueError(f"{label}: bad date in {line[:80]!r}") from e
+        days.setdefault(day, []).append(line)
+    return {day: lines[0] + "".join(rows) for day, rows in days.items()}
 
 
 def path(season: int, file: str) -> str:
     return f"/{season}_{file}.csv"
 
 
-def daily_path(day: date) -> str:
-    return f"/timemachine/team_results/{day:%Y%m%d}_team_results.json.gz"
+def bundle_path(season: int) -> str:
+    return f"/timemachine/bundles/{season}_team_results_daily.zip"
 
 
 class Pages(Protocol):
@@ -406,8 +490,9 @@ class Fetcher:
     None: torvik's file for that season doesn't exist (yet). torvik also
     answers a CSV it doesn't have with a redirect to its home page (and its
     browser check), which `get` reads as None too; `get_bytes`, for the
-    snapshots, raises Redirected, so a blocked request is never recorded as
-    a missing day. A dropped or truncated response is retried once
+    bundles, raises Redirected, so a blocked request is never recorded as
+    missing days. A dropped or truncated response is retried, up to ATTEMPTS
+    times in all (the bundles are a few MB)
     """
 
     def __init__(self, delay: float = REQUEST_DELAY, sleep=time.sleep, clock=time.time):
@@ -425,13 +510,14 @@ class Fetcher:
         return None if data is None else data.decode("utf-8")
 
     def get_bytes(self, path: str) -> bytes | None:
-        try:
-            return self.fetch(path)
-        except (http.client.IncompleteRead, urllib.error.URLError) as e:
-            if isinstance(e, urllib.error.HTTPError):
-                raise
-            print(f"torvik: {e!r}; retrying", flush=True)
-            return self.fetch(path)
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                return self.fetch(path)
+            except (http.client.IncompleteRead, urllib.error.URLError) as e:
+                if isinstance(e, urllib.error.HTTPError) or attempt == ATTEMPTS:
+                    raise
+                print(f"torvik: {e!r}; retrying", flush=True)
+        raise AssertionError("unreachable")
 
     def fetch(self, path: str) -> bytes | None:
         wait = self.last + self.delay - self.clock()
@@ -562,52 +648,77 @@ def missing_days(outdir: Path, season: int) -> dict[date, str]:
     return days
 
 
+# a saved day: torvik's old per-day JSON, or a day's rows of a bundle
+DAY_SUFFIXES = (".json.gz", ".csv.gz")
+
+
+def saved_days(outdir: Path, season: int) -> dict[date, Path]:
+    days = {}
+    directory = daily_dir(outdir, season)
+    for p in directory.iterdir() if directory.is_dir() else []:
+        for suffix in DAY_SUFFIXES:
+            if p.name.endswith(suffix):
+                days[date.fromisoformat(p.name.removesuffix(suffix))] = p
+    return days
+
+
+def read_day(path: Path, season: int) -> list[dict]:
+    """a saved day's rows, parsed"""
+    if path.name.endswith(".json.gz"):
+        day = date.fromisoformat(path.name.removesuffix(".json.gz"))
+        return parse_daily(path.read_bytes(), season, day)
+    day = date.fromisoformat(path.name.removesuffix(".csv.gz"))
+    with gzip.open(path, "rt", newline="") as f:
+        return parse_day(f.read(), season, day)
+
+
 def fetch_days(fetcher: Snapshots, outdir: Path, season: int, today: date) -> int:
     """
-    Fetch the season's snapshots that aren't saved, up to yesterday, and
-    return how many were saved. Each is saved as torvik serves it, after it
-    parses. A 404 or a corrupt file is recorded in MISSING, so it's never
-    requested again, once the day is RECHECK_DAYS old: a snapshot is
-    published the next afternoon, so a recent day's may just not be there
-    yet (or be partly written)
+    Save the season's days that aren't saved, up to yesterday, from its
+    bundle, and return how many were saved. The bundle is only fetched if
+    a day is missing. Each day's rows are saved as torvik serves them,
+    after they parse. A day the bundle doesn't have is recorded in MISSING,
+    so it's never looked for again, once it's RECHECK_DAYS old: a snapshot
+    is published overnight, so a recent day's may just not be there yet
     """
     if season < FIRST_DAILY_SEASON:
         return 0
     directory = daily_dir(outdir, season)
-    saved = {
-        date.fromisoformat(p.name.removesuffix(".json.gz"))
-        for p in directory.glob("*.json.gz")
-    }
+    saved = saved_days(outdir, season)
     missing = missing_days(outdir, season)
+    wanted = [
+        day
+        for day in season_days(season)
+        if day < today and day not in saved and day not in missing
+    ]
+    if not wanted:
+        return 0
+    data = fetcher.get_bytes(bundle_path(season))
+    bundle = {} if data is None else split_bundle(data, season)
+    if data is None:
+        print(f"torvik: no bundle for {season}", flush=True)
     count = 0
-    for day in season_days(season):
-        if day >= today:
-            break
-        if day in saved or day in missing:
-            continue
-        data = fetcher.get_bytes(daily_path(day))
-        reason = "404" if data is None else None
-        if data is not None:
-            try:
-                parse_daily(data, season, day)
-            except CorruptSnapshot as e:
-                print(f"torvik: {e}", flush=True)
-                reason = "corrupt"
-        if reason:
+    for day in wanted:
+        text = bundle.get(day)
+        if text is None:
             if (today - day).days >= RECHECK_DAYS:
-                missing[day] = reason
-                write_atomic(
-                    directory / MISSING,
-                    lambda tmp: tmp.write_text(
-                        "".join(f"{d} {r}\n" for d, r in sorted(missing.items()))
-                    ),
-                )
+                missing[day] = "absent"
             continue
-        assert data is not None
-        write_atomic(
-            directory / f"{day}.json.gz", lambda tmp, data=data: tmp.write_bytes(data)
-        )
+        parse_day(text, season, day)
+
+        def write(tmp, text=text):
+            with gzip.open(tmp, "wt", newline="") as f:
+                f.write(text)
+
+        write_atomic(directory / f"{day}.csv.gz", write)
         count += 1
+    if missing != missing_days(outdir, season):
+        write_atomic(
+            directory / MISSING,
+            lambda tmp: tmp.write_text(
+                "".join(f"{d} {r}\n" for d, r in sorted(missing.items()))
+            ),
+        )
     return count
 
 
@@ -616,12 +727,10 @@ def build_daily(outdir: Path, season: int) -> Path | None:
     Write a season's daily ratings from its saved snapshots. Returns the
     path, or None if there are none
     """
-    files = sorted(daily_dir(outdir, season).glob("*.json.gz"))
     rows = []
     days = 0
-    for f in files:
-        day = date.fromisoformat(f.name.removesuffix(".json.gz"))
-        snapshot = parse_daily(f.read_bytes(), season, day)
+    for day, f in sorted(saved_days(outdir, season).items()):
+        snapshot = read_day(f, season)
         # after the title game, some seasons' snapshots (2020-2023) are the
         # next season's preseason projections, with no games played
         if day.month <= 6 and not any(r["wins"] + r["losses"] for r in snapshot):

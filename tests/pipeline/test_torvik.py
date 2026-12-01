@@ -1,9 +1,10 @@
+import csv
 import gzip
 import http.client
 import io
 import json
-import re
 import urllib.error
+import zipfile
 from datetime import date
 from email.message import Message
 
@@ -327,11 +328,12 @@ def http_error(code, body=b""):
     return urllib.error.HTTPError("u", code, "x", Message(), io.BytesIO(body))
 
 
-def test_fetcher_retries_a_truncated_response_once(monkeypatch):
+def test_fetcher_retries_a_truncated_response(monkeypatch):
     truncated = http.client.IncompleteRead(b"x", 10)
-    assert fetcher_with(monkeypatch, truncated, None).get("/a") == "ok"
+    retries = [truncated] * (torvik.ATTEMPTS - 1)
+    assert fetcher_with(monkeypatch, *retries, None).get("/a") == "ok"
     with pytest.raises(http.client.IncompleteRead):
-        fetcher_with(monkeypatch, truncated, truncated).get("/a")
+        fetcher_with(monkeypatch, *retries, truncated).get("/a")
 
 
 def test_fetcher_redirect_is_none_for_a_csv_only(monkeypatch):
@@ -339,7 +341,7 @@ def test_fetcher_redirect_is_none_for_a_csv_only(monkeypatch):
     assert fetcher_with(monkeypatch, "/").get("/2027_fffinal.csv") is None
     # a snapshot isn't recorded as missing: the run fails instead
     with pytest.raises(torvik.Redirected):
-        fetcher_with(monkeypatch, "/").get_bytes("/a.json.gz")
+        fetcher_with(monkeypatch, "/").get_bytes("/a.zip")
 
 
 def test_a_file_that_was_there_is_never_missing(tmp_path):
@@ -403,89 +405,185 @@ def test_bad_snapshot_fails(data):
         torvik.parse_daily(data, SEASON, date(2026, 1, 5))
 
 
-class FakeDays:
-    """serves a snapshot for `days`, and a 404 for any other day"""
+def bundle_csv(days, teams=341, **values):
+    """a bundle's CSV: `teams` rows for each of `days`"""
+    row = list((dict(TEAM_RESULTS_ROW) | values).values())
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(torvik.BUNDLE_HEADER)
+    for day in days:
+        for i in range(teams):
+            w.writerow([f"{day:%Y%m%d}", row[0], f"Team {i}", *row[2:]])
+    return out.getvalue()
+
+
+def zipped(text):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{SEASON}_team_results_daily.csv", text)
+    return data.getvalue()
+
+
+def bundle(days, **kwargs):
+    """a season's bundle: its CSV, zipped"""
+    return zipped(bundle_csv(days, **kwargs))
+
+
+class FakeBundle:
+    """serves a bundle with `days`, or a 404 if `days` is None"""
 
     def __init__(self, days, data=None):
-        self.days = set(days)
-        self.data = data or snapshot()
+        self.days = None if days is None else set(days)
+        self.data = data
         self.paths = []
 
     def get_bytes(self, path):
         self.paths.append(path)
-        m = re.search(r"/(\d{8})_", path)
-        assert m
-        day = date.fromisoformat(f"{m[1][:4]}-{m[1][4:6]}-{m[1][6:]}")
-        return self.data if day in self.days else None
+        if self.data is not None:
+            return self.data
+        return None if self.days is None else bundle(sorted(self.days))
 
 
 def test_season_days():
     days = torvik.season_days(2026)
     assert (days[0], days[-1]) == (date(2025, 11, 1), date(2026, 4, 15))
-    assert torvik.daily_path(date(2025, 11, 3)) == (
-        "/timemachine/team_results/20251103_team_results.json.gz"
+    assert torvik.bundle_path(2026) == (
+        "/timemachine/bundles/2026_team_results_daily.zip"
     )
+
+
+def test_split_bundle():
+    days = [date(2025, 11, 3), date(2025, 11, 4)]
+    split = torvik.split_bundle(bundle(days), SEASON)
+    assert list(split) == days
+    text = split[date(2025, 11, 4)]
+    lines = text.splitlines()
+    assert lines[0] == ",".join(torvik.BUNDLE_HEADER)
+    assert len(lines) == 342
+    assert all(line.startswith("20251104,") for line in lines[1:])
+    rows = torvik.parse_day(text, SEASON, date(2025, 11, 4))
+    assert len(rows) == 341
+    row = rows[0]
+    assert row["date"] == date(2025, 11, 4)
+    assert row["team"] == "Team 0"
+    assert (row["wins"], row["losses"]) == (37, 3)
+    assert row["qual_games"] == 26
+    assert row["adj_oe"] == 129.5
+    assert set(row) == {name for name, _ in torvik.DAILY_COLUMNS}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<!DOCTYPE html><title>Verifying Browser...</title>",
+        torvik.ZIP_MAGIC + b"not a zip",
+        zipped(bundle_csv([date(2025, 11, 3)]).replace("adjt", "adjT")),
+        zipped(bundle_csv([date(2025, 11, 3)]).replace("\n2025", "\nNov 2025")),
+    ],
+)
+def test_bad_bundle_fails(data):
+    with pytest.raises(ValueError):
+        torvik.split_bundle(data, SEASON)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        bundle_csv([date(2025, 11, 3)], teams=100),
+        bundle_csv([date(2025, 11, 3)], adjoe="x"),
+        bundle_csv([date(2025, 11, 3), date(2025, 11, 4)]),
+        bundle_csv([date(2025, 11, 3)]).replace("date,", "day,", 1),
+    ],
+)
+def test_bad_day_fails(text):
+    with pytest.raises(ValueError):
+        torvik.parse_day(text, SEASON, date(2025, 11, 3))
 
 
 def test_fetch_days(tmp_path):
     # the season so far: snapshots from Nov 3; Nov 8's isn't published yet
     today = date(2025, 11, 9)
-    fetcher = FakeDays([date(2025, 11, d) for d in range(3, 8)])
+    fetcher = FakeBundle([date(2025, 11, d) for d in range(3, 8)])
     assert torvik.fetch_days(fetcher, tmp_path, SEASON, today) == 5
-    # nothing for today, which can't have a snapshot yet
-    assert len(fetcher.paths) == 8
+    assert fetcher.paths == [torvik.bundle_path(SEASON)]
     directory = torvik.daily_dir(tmp_path, SEASON)
-    assert (directory / "2025-11-03.json.gz").read_bytes() == fetcher.data
-    # the old 404s are recorded, Nov 8's will be tried again
+    with gzip.open(directory / "2025-11-03.csv.gz", "rt") as f:
+        assert f.read() == bundle_csv([date(2025, 11, 3)])
+    # the old absent days are recorded, Nov 8 will be looked for again
     assert torvik.missing_days(tmp_path, SEASON) == {
-        date(2025, 11, 1): "404",
-        date(2025, 11, 2): "404",
+        date(2025, 11, 1): "absent",
+        date(2025, 11, 2): "absent",
     }
     assert (directory / "missing.txt").read_text() == (
-        "2025-11-01 404\n2025-11-02 404\n"
+        "2025-11-01 absent\n2025-11-02 absent\n"
     )
 
+    # Nov 8's is out now, and a saved day isn't rewritten from a revised bundle
+    assert fetcher.days is not None
     fetcher.days.add(date(2025, 11, 8))
-    fetcher.paths = []
-    # Nov 8's is out now; Nov 9's isn't yet, and is too recent to be missing
+    fetcher.data = None
+    (directory / "2025-11-03.csv.gz").write_bytes(b"kept")
     assert torvik.fetch_days(fetcher, tmp_path, SEASON, date(2025, 11, 10)) == 1
-    assert fetcher.paths == [
-        torvik.daily_path(date(2025, 11, 8)),
-        torvik.daily_path(date(2025, 11, 9)),
+    assert (directory / "2025-11-03.csv.gz").read_bytes() == b"kept"
+    assert (directory / "2025-11-08.csv.gz").exists()
+
+    # with nothing missing, there's no request
+    fetcher.paths = []
+    (directory / "2025-11-09.csv.gz").write_bytes(b"")
+    assert torvik.fetch_days(fetcher, tmp_path, SEASON, date(2025, 11, 10)) == 0
+    assert fetcher.paths == []
+
+
+def test_fetch_days_keeps_the_old_json_days(tmp_path):
+    directory = torvik.daily_dir(tmp_path, SEASON)
+    directory.mkdir(parents=True)
+    (directory / "2025-11-01.json.gz").write_bytes(snapshot())
+    (directory / "missing.txt").write_text("2025-11-02 404\n")
+    fetcher = FakeBundle([date(2025, 11, d) for d in range(1, 5)])
+    assert torvik.fetch_days(fetcher, tmp_path, SEASON, date(2025, 11, 5)) == 2
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "2025-11-01.json.gz",
+        "2025-11-03.csv.gz",
+        "2025-11-04.csv.gz",
+        "missing.txt",
     ]
+    path = torvik.build_daily(tmp_path, SEASON)
+    dates = duckdb.execute(
+        f"SELECT date::VARCHAR, count(*) FROM read_parquet('{path}') GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    assert dates == [("2025-11-01", 341), ("2025-11-03", 341), ("2025-11-04", 341)]
+
+
+def test_fetch_days_without_a_bundle(tmp_path):
+    fetcher = FakeBundle(None)
+    assert torvik.fetch_days(fetcher, tmp_path, SEASON, date(2025, 11, 2)) == 0
+    assert torvik.missing_days(tmp_path, SEASON) == {}
 
 
 def test_fetch_days_before_the_first_season(tmp_path):
-    fetcher = FakeDays([])
+    fetcher = FakeBundle([])
     assert torvik.fetch_days(fetcher, tmp_path, 2009, date(2026, 10, 11)) == 0
     assert fetcher.paths == []
 
 
-def test_corrupt_snapshot(tmp_path):
+def test_corrupt_snapshot():
     # gzip that fails its CRC check, like torvik's 2013-03-17
     corrupt = snapshot()[:-8] + bytes(8)
     with pytest.raises(torvik.CorruptSnapshot):
         torvik.parse_daily(corrupt, SEASON, date(2025, 11, 1))
-    fetcher = FakeDays([date(2025, 11, 1), date(2025, 11, 2)], data=corrupt)
-    assert torvik.fetch_days(fetcher, tmp_path, SEASON, date(2025, 11, 4)) == 0
-    # skipped like a 404: recorded once it's old, tried again until then
-    missing = torvik.missing_days(tmp_path, SEASON)
-    assert missing[date(2025, 11, 1)] == "corrupt"
-    assert date(2025, 11, 2) not in missing
-    assert not list(torvik.daily_dir(tmp_path, SEASON).glob("*.json.gz"))
 
 
-def test_a_bad_snapshot_is_not_saved(tmp_path):
-    fetcher = FakeDays([date(2025, 11, 1)], data=b"<html>Verifying Browser...</html>")
+def test_a_bad_bundle_saves_nothing(tmp_path):
+    fetcher = FakeBundle([], data=b"<html>Verifying Browser...</html>")
     with pytest.raises(ValueError):
         torvik.fetch_days(fetcher, tmp_path, SEASON, date(2025, 11, 2))
-    assert not list(torvik.daily_dir(tmp_path, SEASON).glob("*.json.gz"))
+    assert not torvik.daily_dir(tmp_path, SEASON).exists()
 
 
 def test_build_daily(tmp_path):
     assert torvik.build_daily(tmp_path, SEASON) is None
     days = [date(2025, 11, 3), date(2025, 11, 4)]
-    torvik.fetch_days(FakeDays(days), tmp_path, SEASON, date(2025, 11, 5))
+    torvik.fetch_days(FakeBundle(days), tmp_path, SEASON, date(2025, 11, 5))
     path = torvik.build_daily(tmp_path, SEASON)
     assert path == dataset_path(
         tmp_path / "ncaam/torvik", "torvik_ratings_daily", SEASON

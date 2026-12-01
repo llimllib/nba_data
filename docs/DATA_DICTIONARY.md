@@ -1482,7 +1482,10 @@ WHERE season = 2026 AND team = 'Connecticut' ORDER BY date;
   the preseason projections before the first game, from 2021. 2024 and
   2025 also run to April 15 with copies of the final ratings. The current
   season gets each
-  day's snapshot the day after (torvik publishes them the next afternoon).
+  day's snapshot the day after (torvik rebuilds the season's bundle
+  overnight). Each day is saved once: the current season's bundle can
+  revise past days a little (a late game, the ratings recomputed), and
+  those revisions aren't picked up.
   There are no gaps within a season but one: torvik's file for 2013-03-17
   is corrupt
 - **As published:** these are the ratings torvik showed that day. Torvik
@@ -1502,10 +1505,15 @@ WHERE season = 2026 AND team = 'Connecticut' ORDER BY date;
   the next season's preseason projections (no games played); those days
   are dropped
 
-Raw snapshots are kept as served, at
-`ncaam/raw/torvik/<season>/daily/<date>.json.gz`; `missing.txt` there lists
-the days torvik has no snapshot for (`404`) or a corrupt one (`corrupt`),
-which are never requested again.
+Raw snapshots are kept as served, under
+`ncaam/raw/torvik/<season>/daily/`. Torvik now serves a season's snapshots
+as one zipped CSV (`/timemachine/bundles/<season>_team_results_daily.zip`,
+with a `date` column and values to 4 decimals), and each day's rows are
+saved, under its header, as `<date>.csv.gz`. Days saved before December
+2026 are torvik's old per-day gzipped JSON, `<date>.json.gz`, which has the
+same 45 values unrounded. `missing.txt` there lists the days torvik has no
+snapshot for (`absent` from the bundle; `404` or `corrupt` from the per-day
+files), which are never looked for again.
 
 ### ESPN (`ncaam/espn/`)
 
