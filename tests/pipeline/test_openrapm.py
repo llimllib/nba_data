@@ -80,6 +80,11 @@ def test_ratings_before_wosa_have_null_wosa():
     assert o.rating_rows(ratings(r))[0]["wosa"] is None
 
 
+def test_null_wosa_under_the_median_is_null():
+    r = rating(2026, 1, wosa=None)
+    assert o.rating_rows(ratings(r))[0]["wosa"] is None
+
+
 @pytest.mark.parametrize(
     "doc",
     [

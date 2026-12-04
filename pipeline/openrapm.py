@@ -17,7 +17,9 @@ docs/data/:
                             WOSA], ...]}}
 
 WOSA, wins over starter average, was added 2026-11-03; it's NULL in the
-versions before.
+versions before. From 2026-12-03 the files hold null WOSA for a player under
+his season's median possessions (every player in the season counted), and
+so do we.
 
 The decomposition has the same rows, with each side's rating split into
 pieces that add up to it (box score, on court, off court, team SOS, box
@@ -161,7 +163,7 @@ def rating_rows(doc: dict) -> list[dict]:
                 "o_rating": number(r["o"], f"{label} o"),
                 "d_rating": number(r["d"], f"{label} d"),
                 "rating": number(r["t"], f"{label} t"),
-                "wosa": number(r["w"], f"{label} w") if "w" in r else None,
+                "wosa": None if r.get("w") is None else number(r["w"], f"{label} w"),
             }
         )
     return rows
