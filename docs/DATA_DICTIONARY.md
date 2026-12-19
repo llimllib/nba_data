@@ -1140,8 +1140,11 @@ season only).
 ### `epm/season=<season>/data.parquet`
 
 One row per player per season type, for players who played (the site also
-lists rostered players with no games, which are dropped). Join `players` for
-names and `team_seasons` for abbreviations.
+lists rostered players with no games, which are dropped). Players not in
+that season's `player_seasons` are dropped too: the site has credited games
+to players who never played one (Shareef O'Neal, DAL, 2027). The same
+holds for `epm_daily`. Join `players` for names and `team_seasons` for
+abbreviations.
 
 | Column | Type | Description |
 |--------|------|-------------|

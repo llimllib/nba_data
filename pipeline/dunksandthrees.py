@@ -722,25 +722,44 @@ def write_table(
     return path
 
 
-def build_epm(outdir: Path, season: int, pages: dict[str, dict]) -> Path | None:
+def epm_names(data: dict) -> dict[str, str | None]:
+    """player id -> name on a season page, for reporting dropped players"""
+    k = data["k"]
+    if "player_name" not in k:
+        return {}
+    return {str(r[k["player_id"]]): r[k["player_name"]] for r in data["stats"]}
+
+
+def build_epm(
+    outdir: Path, season: int, pages: dict[str, dict], known: set[str] | None
+) -> Path | None:
     """
     Write a season's EPM from its pages (season type -> page data), which
-    must include the regular season. Returns the path, or None if no one
-    has played yet
+    must include the regular season. Only players in `known`, the season's
+    player_seasons, are kept, so the integrity check passes: the site has
+    credited a game to a player who has never played one (Shareef O'Neal,
+    DAL, 2027). With no player_seasons (None), everyone who played is kept.
+    Returns the path, or None if no one has played yet
     """
     rows = []
     for season_type, data in pages.items():
-        rows += played(epm_rows(data, season_type))
+        page_rows = played(epm_rows(data, season_type))
+        if known is not None:
+            page_rows = known_only(
+                page_rows, known, f"{season_type} {season}", epm_names(data)
+            )
+        rows += page_rows
     if not any(r["season_type"] == "regular_season" for r in rows):
         print(f"dunksandthrees: no regular-season games in {season} yet")
         return None
     return write_table(outdir, "epm", EPM_COLUMNS, rows, ["season_type", "player_id"])
 
 
-def build_epm_daily(outdir: Path, season: int) -> Path | None:
+def build_epm_daily(outdir: Path, season: int, known: set[str] | None) -> Path | None:
     """
-    Write a season's EPM as of each day, from every saved day's pages.
-    Returns the path, or None if no one has played on any of them
+    Write a season's EPM as of each day, from every saved day's pages,
+    keeping players in `known` as build_epm does. Returns the path, or None
+    if no one has played on any of them
     """
     rows = []
     for season_type in SEASON_TYPES:
@@ -748,9 +767,10 @@ def build_epm_daily(outdir: Path, season: int) -> Path | None:
             data = page_data(read_raw(path))
             if data["season"] != season:
                 raise ValueError(f"dunksandthrees: {path} is for {data['season']}")
-            rows += [
-                {**r, "as_of_date": as_of} for r in played(epm_rows(data, season_type))
-            ]
+            day = played(epm_rows(data, season_type))
+            if known is not None:
+                day = known_only(day, known, f"{season_type} {as_of}")
+            rows += [{**r, "as_of_date": as_of} for r in day]
     if not rows:
         print(f"dunksandthrees: no daily EPM for {season} yet")
         return None
@@ -843,20 +863,38 @@ def known_rows(
         raise ValueError(
             f"dunksandthrees: predictive page is for {data['season']}, not {season}"
         )
-    rows = predictive_rows(data)
-    kept = [r for r in rows if r["player_id"] in known]
-    if report and len(kept) < len(rows):
+    names = None
+    if report:
         names = {str(r.get("player_id")): r.get("player_name") for r in data["stats"]}
-        dropped = sorted(names[r["player_id"]] or "" for r in rows if r not in kept)
+    return known_only(predictive_rows(data), known, f"predictive {data['date']}", names)
+
+
+def known_only(
+    rows: list[dict],
+    known: set[str],
+    label: str,
+    names: dict[str, str | None] | None = None,
+) -> list[dict]:
+    """
+    The rows for players in `known`, listing the others if given their
+    `names`. Raises ValueError if fewer than half the players are known
+    """
+    kept = [r for r in rows if r["player_id"] in known]
+    if names is not None and len(kept) < len(rows):
+        dropped = sorted(
+            f"{names.get(r['player_id']) or '?'} ({r['player_id']})"
+            for r in rows
+            if r["player_id"] not in known
+        )
         print(
-            f"dunksandthrees: predictive {data['date']}: dropped {len(dropped)} "
+            f"dunksandthrees: {label}: dropped {len(dropped)} "
             f"players not in player_seasons: {dropped}"
         )
     # nearly every player is in player_seasons; fewer means one of the two
     # isn't what we think it is
     if len(kept) < len(rows) / 2:
         raise ValueError(
-            f"dunksandthrees predictive {data['date']}: only {len(kept)} of "
+            f"dunksandthrees {label}: only {len(kept)} of "
             f"{len(rows)} players are in player_seasons"
         )
     return kept
@@ -960,13 +998,14 @@ def update_players(outdir: Path, today: date) -> None:
         del pages["playoffs"]
     if season < current_season(today):
         print(f"dunksandthrees: the site is still on {season}")
-    build_epm(outdir, season, pages)
+    known = known_players(outdir, season)
+    build_epm(outdir, season, pages, known)
     if season == current_season(today):
         # the pages have no date of their own: they're as of the day fetched
         for season_type in pages:
             path = daily_raw_path(outdir, season, season_type, today.isoformat())
             save_raw(path, html[season_type])
-        build_epm_daily(outdir, season)
+        build_epm_daily(outdir, season, known)
 
     predictive = fetch_page(outdir, "predictive", today, predictive_data)
     save_raw(
@@ -981,8 +1020,9 @@ def update_players(outdir: Path, today: date) -> None:
             f"not {season}; skipping it"
         )
         return
-    season = predictive["season"]
-    known = known_players(outdir, season)
+    if predictive["season"] != season:
+        season = predictive["season"]
+        known = known_players(outdir, season)
     build_predictive(outdir, season, predictive, known)
     if season == current_season(today):
         build_predictive_daily(outdir, season, known)
@@ -1003,14 +1043,14 @@ def main(argv: list[str] | None = None) -> None:
         return
     for season, pages in sorted(saved_pages(args.out).items()):
         if "regular_season" in pages:
-            build_epm(args.out, season, pages)
+            build_epm(args.out, season, pages, known_players(args.out, season))
     # a season's predictive pages may be saved before its season pages are
     for season_dir in sorted((args.out / RAW_DIR).glob("[0-9][0-9][0-9][0-9]")):
         season = int(season_dir.name)
+        known = known_players(args.out, season)
         if any(saved_days(args.out, season, t) for t in SEASON_TYPES):
-            build_epm_daily(args.out, season)
+            build_epm_daily(args.out, season, known)
         if predictive := latest_predictive(args.out, season):
-            known = known_players(args.out, season)
             build_predictive(args.out, season, predictive, known)
             build_predictive_daily(args.out, season, known)
         if ratings := latest_team_ratings(args.out, season):

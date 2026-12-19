@@ -9,6 +9,20 @@ from pipeline.output import dataset_path
 
 SEASON = 2026
 
+known_players = d.known_players
+
+
+@pytest.fixture(autouse=True)
+def no_bucket(monkeypatch):
+    """player_seasons only from `out`, never the real bucket"""
+
+    def local(outdir, season):
+        path = dataset_path(outdir / d.STATS_DIR, "player_seasons", season)
+        return known_players(outdir, season) if path.is_file() else None
+
+    monkeypatch.setattr(d, "known_players", local)
+
+
 # the page's columns, in its order (a subset; the rest are optional)
 KEYS = [
     "season", "age", "seasontype", "scope_id", "team_id", "team_alias", "player_id",
@@ -184,7 +198,7 @@ def test_build_epm(tmp_path):
         "regular_season": d.page_data(page([player(1), player(2, gp=0)])),
         "playoffs": d.page_data(page([player(1, seasontype=4)], seasontype=4)),
     }
-    path = d.build_epm(tmp_path, SEASON, pages)
+    path = d.build_epm(tmp_path, SEASON, pages, None)
     assert path == dataset_path(tmp_path / d.OUT_DIR, "epm", SEASON)
     assert read(path).select("season_type, player_id").fetchall() == [
         ("playoffs", "1"),
@@ -200,7 +214,25 @@ def test_build_epm(tmp_path):
 
 def test_nothing_written_before_anyone_plays(tmp_path):
     pages = {"regular_season": d.page_data(page([player(1, gp=0)]))}
-    assert d.build_epm(tmp_path, SEASON, pages) is None
+    assert d.build_epm(tmp_path, SEASON, pages, None) is None
+    assert not (tmp_path / "nba").exists()
+
+
+def test_build_epm_drops_players_not_in_player_seasons(tmp_path, capsys):
+    # the site credited a game to Shareef O'Neal (2027), who never played one
+    unknown = player(3, player_name=None)
+    pages = {"regular_season": d.page_data(page([player(1), player(2), unknown]))}
+    path = d.build_epm(tmp_path, SEASON, pages, {"1", "2"})
+    assert read(path).select("player_id").fetchall() == [("1",), ("2",)]
+    assert "dropped 1 players not in player_seasons: ['? (3)']" in (
+        capsys.readouterr().out
+    )
+
+
+def test_build_epm_with_few_known_players_fails(tmp_path):
+    pages = {"regular_season": d.page_data(page([player(i) for i in (1, 2, 3)]))}
+    with pytest.raises(ValueError, match="only 1 of 3 players are in player_seasons"):
+        d.build_epm(tmp_path, SEASON, pages, {"1"})
     assert not (tmp_path / "nba").exists()
 
 
@@ -321,9 +353,9 @@ def write_player_seasons(outdir, player_ids, season=SEASON):
 def test_known_players_reads_out_first(tmp_path):
     out, bucket = tmp_path / "out", tmp_path / "bucket"
     write_player_seasons(bucket, ["1", "2"])
-    assert d.known_players(out, SEASON, str(bucket)) == {"1", "2"}
+    assert known_players(out, SEASON, str(bucket)) == {"1", "2"}
     write_player_seasons(out, ["3"])
-    assert d.known_players(out, SEASON, str(bucket)) == {"3"}
+    assert known_players(out, SEASON, str(bucket)) == {"3"}
 
 
 def test_build_predictive_before_anyone_plays(tmp_path):
