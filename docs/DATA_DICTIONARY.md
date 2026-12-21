@@ -179,7 +179,7 @@ ORDER BY ppg DESC LIMIT 10;
 | `team_epm`, `team_epm_daily` | view | dunksandthrees' team ratings, the latest day and every day fetched, from 2027 |
 | `openrapm` | view | OpenRAPM player ratings, from 1997 (`nba/openrapm/`) |
 | `team_openrapm`, `team_openrapm_daily` | view | OpenRAPM's team power ratings, the latest day and every day, from 2027 |
-| `players` | table | One row per `player_id`: `name` (the latest one known), `first_season`, `last_season` (seasons on a roster count, even without games). A table, so joining it reads no parquet files |
+| `players` | table | One row per `player_id`: `name` (the latest one known), `first_season`, `last_season` (the first and last seasons in `player_seasons`, 1997 on, where a season on a roster or in preseason counts, even without games; for the season of a player's first NBA game, see `player_seasons.first_season`). A table, so joining it reads no parquet files |
 | `player_season_stats_per_game`, `player_season_stats_per_36`, `player_season_stats_per_100` | view | `player_season_stats` with counting stats scaled; see below |
 | `metadata` | table | Per dataset: `source`, `first_season`, `last_season`, `seasons`, and `updated`, when its newest file was uploaded |
 
@@ -740,12 +740,24 @@ who didn't play). Players on international preseason opponents have a NULL
 | season, player_id | | Key |
 | name | VARCHAR | |
 | played | BOOLEAN | False for rostered players with no games that season (injured, say) |
+| first_season | INTEGER | The season of the player's first regular-season or playoff game, this season or earlier; NULL if they haven't played one yet. See below |
 
 For the current season the rosters are refreshed daily, and a player on
 any roster since 2026-10-20 stays listed after leaving it (waived before
 playing, say). Before that, and in finished seasons, only the latest
 (final) rosters count, so a player who left a team without playing for it
 isn't listed.
+
+`first_season` is how the NBA counts a rookie: preseason games don't count,
+nor does a season on a roster without a game, so Joel Embiid's is 2017
+(drafted in 2014, he sat out two seasons) and a draft pick who hasn't
+played yet has NULL. A player's experience is `season - first_season + 1`,
+1 for a rookie, or NULL for a player who hasn't played. It comes from every
+season's `player_season_stats`, and for players who started before 1997,
+from stats.nba.com's `commonallplayers` (`FROM_YEAR`; that list is
+`pipeline/first_seasons_before_1997.csv`). It's NULL in the seasons before a
+player's first game too (Embiid's 2015 and 2016), so a finished season's
+file doesn't change.
 
 **`games/season=<season>/data.parquet`**: one row per game in `team_game_logs`.
 

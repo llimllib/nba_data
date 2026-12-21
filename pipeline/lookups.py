@@ -4,12 +4,14 @@ the names and abbreviations the other tables leave out:
 
     team_seasons    team_id -> abbreviation, name, conference, division and
                     NBA Cup group that season
-    player_seasons  player_id -> name that season, and whether they played
+    player_seasons  player_id -> name that season, whether they played, and
+                    the season of their first regular-season or playoff
+                    game
     games           game_id -> date, teams, and what the game id encodes
 
 Called from pipeline.stats.build_season, which has loaded the raw responses
-(tgl_base, pgl_base, ps_*_base, rosters, standings, cup_groups) and built
-team_game_logs.
+(tgl_base, pgl_base, ps_*_base, rosters, standings, cup_groups,
+first_seasons) and built team_game_logs and player_season_stats.
 """
 
 import duckdb
@@ -95,13 +97,26 @@ def build_team_seasons(con: duckdb.DuckDBPyConnection, season: int) -> None:
 def build_player_seasons(con: duckdb.DuckDBPyConnection, season: int) -> None:
     # Everyone who played, and everyone on a team's roster, who may not have
     # (injured, say). Season stats and roster rows have no date, so they
-    # sort before every game
+    # sort before every game.
+    #
+    # first_season is the season of their first regular-season or playoff
+    # game, this one or earlier (first_seasons has the earlier ones), and
+    # NULL until they've played one: preseason doesn't count, nor does a
+    # season on a roster without a game, as the NBA counts a rookie. It's
+    # NULL in the files of seasons before their first game too, so a
+    # finished season's file doesn't change when someone in it first plays
     con.execute(
         f"""
         CREATE OR REPLACE TABLE player_seasons AS
         SELECT {season}::INTEGER AS season, player_id,
             arg_max(player_name, game_date) AS name,
-            bool_or(played) AS played
+            bool_or(played) AS played,
+            coalesce(
+                any_value(f.first_season),
+                CASE WHEN player_id IN (
+                    SELECT player_id FROM player_season_stats WHERE gp > 0)
+                THEN {season} END
+            )::INTEGER AS first_season
         FROM (
             SELECT player_id::VARCHAR AS player_id, player_name, game_date::VARCHAR AS game_date,
                 true AS played
@@ -112,7 +127,8 @@ def build_player_seasons(con: duckdb.DuckDBPyConnection, season: int) -> None:
             SELECT player_id::VARCHAR, player_name, '', true FROM ps_playoffs_base
             UNION ALL
             SELECT player_id, player_name, '', false FROM rosters
-        )
+        ) p
+        LEFT JOIN first_seasons f USING (player_id)
         WHERE player_id IS NOT NULL
         GROUP BY player_id
         ORDER BY player_id

@@ -19,6 +19,17 @@ GAME = "0022500001"
 CUP_FINAL = "0062500001"
 
 
+@pytest.fixture(autouse=True)
+def no_first_seasons_before(tmp_path_factory, monkeypatch):
+    """
+    an empty BEFORE_FIRST_SEASON, since the real one has players with the
+    tests' made-up ids
+    """
+    path = tmp_path_factory.mktemp("before") / "before.csv"
+    path.write_text("player_id,first_season,name\n")
+    monkeypatch.setattr(stats, "BEFORE_FIRST_SEASON", path)
+
+
 def response(headers, rows, as_list=True):
     rs = {"name": "x", "headers": headers, "rowSet": rows}
     return {"resource": "x", "parameters": {}, "resultSets": [rs] if as_list else rs}
@@ -280,8 +291,10 @@ def test_team_oreb(tmp_path):
 
 
 @pytest.mark.parametrize("url", [None, "http://nowhere.invalid"])
-def test_team_oreb_without_events(tmp_path, url):
-    # a bucket that can't be read doesn't stop the build
+def test_team_oreb_without_events(tmp_path, url, monkeypatch):
+    # a bucket that can't be read doesn't stop the build (with no earlier
+    # seasons, so first_season doesn't read it)
+    monkeypatch.setattr(stats, "FIRST_SEASON", 2026)
     write_raw(tmp_path)
     assert stats.build_season(tmp_path, 2026, url)
     assert all(r["team_oreb"] is None for r in read(tmp_path, "team_game_logs"))
@@ -898,11 +911,69 @@ def test_player_seasons_includes_rostered_players(tmp_path):
         "player_id": "9",
         "name": "Injured",
         "played": False,
+        "first_season": None,
     }
     # a name from a game wins over the roster's
     assert rows["1"]["name"] == "A"
     assert rows["1"]["played"] is True
     assert rows["2"]["played"] is True
+
+
+def write_season_stats(outdir, season, gp):
+    """an earlier season's player_season_stats; gp: player_id -> games"""
+    path = dataset_path(outdir / stats.OUT_DIR, "player_season_stats", season)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = ", ".join(f"('{pid}', {games})" for pid, games in gp.items())
+    duckdb.default_connection().sql(
+        f"COPY (SELECT {season} AS season, 'regular_season' AS season_type, * "
+        f"FROM (VALUES {rows}) t(player_id, gp)) TO '{path}'"
+    )
+
+
+def first_seasons(outdir, season=2026):
+    return {
+        r["player_id"]: r["first_season"]
+        for r in read(outdir, "player_seasons", season)
+    }
+
+
+def test_first_season(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats, "FIRST_SEASON", 2020)
+    before = tmp_path / "before.csv"
+    before.write_text("player_id,first_season,name\n2,1990,B\n")
+    monkeypatch.setattr(stats, "BEFORE_FIRST_SEASON", before)
+    # 1 first played in 2022 (2021's 0 games don't count); 2 started
+    # before the stats do; 3 first plays this season; 9 is on a roster but
+    # hasn't played, this season or before
+    write_season_stats(tmp_path, 2021, {"1": 0})
+    write_season_stats(tmp_path, 2022, {"1": 30})
+    write_season_stats(tmp_path, 2024, {"1": 50, "2": 10})
+    base = season_stats((1, 2, 3))["base"]
+    write_raw(tmp_path, player_stats_regular_season_base=base)
+    write_rosters(tmp_path, {BOS: [(9, "Injured")]})
+    # 2020, 2023 and 2025 have no stats in out/ and there's no bucket
+    assert stats.build_season(tmp_path, 2026)
+    assert first_seasons(tmp_path) == {"1": 2022, "2": 1990, "3": 2026, "9": None}
+    assert types(tmp_path, "player_seasons")["first_season"] == "INTEGER"
+
+
+def test_first_season_reads_the_bucket(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats, "FIRST_SEASON", 2024)
+    out, bucket = tmp_path / "out", tmp_path / "bucket"
+    write_season_stats(bucket, 2024, {"1": 5, "2": 5})
+    write_season_stats(bucket, 2025, {"2": 5})
+    # out/'s file wins over the bucket's
+    write_season_stats(out, 2024, {"2": 5})
+    write_raw(out)
+    assert stats.build_season(out, 2026, str(bucket))
+    assert first_seasons(out) == {"1": 2026, "2": 2024}
+
+
+def test_first_season_fails_without_the_bucket(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats, "FIRST_SEASON", 2025)
+    write_raw(tmp_path)
+    with pytest.raises(duckdb.IOException):
+        stats.build_season(tmp_path, 2026, str(tmp_path / "nowhere"))
 
 
 def test_player_seasons_without_rosters(tmp_path):

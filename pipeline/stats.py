@@ -65,6 +65,12 @@ Season stats are totals only; per-game, per-36 and per-100 values are
 computed from them in the catalog. Everything is relative to an output
 directory laid out like the basketball-data bucket; see docs/v2.md.
 
+player_seasons.first_season, the season of a player's first regular-season
+or playoff game, comes from every earlier season's player_season_stats,
+read from --out if it has the file and the bucket otherwise, and for
+players who started before 1997, the first season with stats, from
+first_seasons_before_1997.csv (#125).
+
 team_game_logs.team_oreb is counted from the play-by-play, which
 pipeline.rotations fetches after this runs: the season's game_events is
 read from --out if it's there, and the bucket otherwise. The update runs
@@ -123,6 +129,15 @@ TIMEOUT = 60
 RETRY_DELAYS = [1, 2, 5, 10, 20, 30, 60, 60, 60]
 
 SEASON_TYPES = {"regular_season": "Regular Season", "playoffs": "Playoffs"}
+
+# the first season stats.nba.com has stats for (1996-97)
+FIRST_SEASON = 1997
+# The first season of the players who started before FIRST_SEASON and
+# played in it or later: FROM_YEAR + 1 from stats.nba.com's
+# commonallplayers. FROM_YEAR counts a season on a roster without a game
+# (Embiid's is 2014-15; he first played in 2016-17), which our stats can't
+# check this far back, but it never counts preseason
+BEFORE_FIRST_SEASON = Path(__file__).parent / "first_seasons_before_1997.csv"
 
 # pipeline.rotations' play-by-play, for team_game_logs.team_oreb
 EVENTS = "game_events"
@@ -750,6 +765,60 @@ def load_team_orebs(
         print(f"stats: no {EVENTS} for {season}; team_oreb is NULL")
 
 
+def load_first_seasons(
+    con: duckdb.DuckDBPyConnection, outdir: Path, season: int, url: str | None = None
+) -> None:
+    """
+    Load `first_seasons` (player_id, first_season): the season of each
+    player's first regular-season or playoff game before `season`, from
+    every earlier season's player_season_stats (from `outdir` if it has the
+    file, else from the bucket at `url`) and BEFORE_FIRST_SEASON. A season
+    that can't be read from the bucket fails the build, since its players'
+    first seasons would come out wrong. With no `url`, only `outdir`'s
+    seasons count
+    """
+    sources, missing = [], []
+    for s in range(FIRST_SEASON, season):
+        local = dataset_path(outdir / OUT_DIR, "player_season_stats", s)
+        if local.is_file():
+            sources.append(str(local))
+        elif url:
+            sources.append(
+                f"{url}/{OUT_DIR}/player_season_stats/season={s}/data.parquet"
+            )
+        else:
+            missing.append(s)
+    if missing:
+        print(
+            f"stats: no player_season_stats for {missing[0]}-{missing[-1]} "
+            f"({len(missing)} seasons); first_season counts only the others"
+        )
+    earlier = (
+        f"""
+        SELECT player_id::VARCHAR AS player_id, min(season)::INTEGER AS first_season
+        FROM read_parquet({sources!r}, hive_partitioning = false, union_by_name = true)
+        WHERE gp > 0
+        GROUP BY ALL
+        """
+        if sources
+        else "SELECT NULL::VARCHAR AS player_id, NULL::INTEGER AS first_season WHERE false"
+    )
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE first_seasons AS
+        SELECT player_id, min(first_season) AS first_season
+        FROM (
+            {earlier}
+            UNION ALL
+            SELECT player_id::VARCHAR, first_season::INTEGER
+            FROM read_csv('{BEFORE_FIRST_SEASON}', all_varchar = true)
+            WHERE first_season::INTEGER < {season}
+        )
+        GROUP BY ALL
+        """
+    )
+
+
 def build_team_game_logs(con: duckdb.DuckDBPyConnection, season: int) -> None:
     join_raw(con, ["tgl_base", "tgl_advanced"], ["game_id", "team_id"], "tgl")
     # 12 of Sacramento's 1996-97 games have fractional turnovers (17.8),
@@ -921,7 +990,8 @@ def build_player_season_stats(con: duckdb.DuckDBPyConnection, season: int) -> No
     query = (
         " UNION ALL BY NAME ".join(parts)
         if parts
-        else "SELECT NULL::INTEGER AS season, NULL AS season_type, NULL AS player_id WHERE false"
+        else "SELECT NULL::INTEGER AS season, NULL AS season_type, NULL AS player_id, "
+        "NULL::INTEGER AS gp WHERE false"
     )
     con.execute(
         f"CREATE OR REPLACE TABLE player_season_stats AS {query} ORDER BY season_type, player_id"
@@ -1010,8 +1080,9 @@ def build_season(
     """
     Build the parquet files for `season` from its raw responses. Returns
     False if there are none. A dataset with no rows (no games played yet) is
-    not written. game_events, for team_oreb, is read from the bucket at
-    `url` if `outdir` doesn't have it. With `now`, when the responses were
+    not written. game_events, for team_oreb, and earlier seasons'
+    player_season_stats, for first_season, are read from the bucket at
+    `url` if `outdir` doesn't have them. With `now`, when the responses were
     fetched, games missing from the team game logs long after they ended
     are reported
     """
@@ -1039,6 +1110,7 @@ def build_season(
     load_standings(con, outdir, season)
     load_cup_groups(con, outdir, season)
     load_team_orebs(con, outdir, season, url)
+    load_first_seasons(con, outdir, season, url)
 
     # the lookups read team_game_logs, so they're built after it
     builders = {
@@ -1120,7 +1192,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--url",
         default=URL,
-        help=f"bucket URL for game_events if --out has none (default: {URL})",
+        help="bucket URL for game_events and earlier seasons' player_season_stats "
+        f"if --out has none (default: {URL})",
     )
     args = parser.parse_args(argv)
 
