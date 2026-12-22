@@ -150,6 +150,23 @@ jobs:
           fi
         env: *spaces
 
+      # each game's hustle stats (charges drawn, deflections, ...), one
+      # request a game, like the rotations: only games it doesn't have (and
+      # the last two days' in the full runs, so a game fetched before the NBA
+      # published its hustle stats is filled in), built from every saved
+      # game. A failure doesn't stop the rest from publishing
+      - name: Game hustle stats
+        id: game_hustle
+        continue-on-error: true
+        run: |
+          aws s3 sync "s3://$BUCKET/nba/raw/stats/$SEASON/hustle/" "out/nba/raw/stats/$SEASON/hustle/" --no-progress
+          if [ "${{ inputs.full }}" = "true" ]; then
+            uv run python -m pipeline.game_hustle --out out --minutes 5
+          else
+            uv run python -m pipeline.game_hustle --out out --minutes 5 --no-recent
+          fi
+        env: *spaces
+
       # team_game_logs.team_oreb is counted from game_events, so rebuild
       # the stats from this run's responses (no requests) to add the games
       # just fetched. If the rotations failed, it reads the bucket's
@@ -258,6 +275,12 @@ jobs:
         if: always() && steps.rotations.outcome == 'failure'
         run: |
           echo "::error::the rotations step failed; the other files were published"
+          exit 1
+
+      - name: Report a game hustle stats failure
+        if: always() && steps.game_hustle.outcome == 'failure'
+        run: |
+          echo "::error::the game hustle stats step failed; the other files were published"
           exit 1
 
       - name: Report a betting lines failure

@@ -14,6 +14,11 @@
 # request per season type, 2016 on) and publishes them with
 # player_hustle_stats.
 #
+# With --game-hustle, it fetches each game's hustle stats (pipeline.game_hustle;
+# one request a game, only for games the bucket doesn't have, ~1 hour a
+# season) and publishes them with player_game_hustle_stats. If it stops,
+# run it again: it picks up where it left off.
+#
 # If stats.nba.com keeps failing, or any games are still missing at the end,
 # it stops before uploading; run it again to fetch the rest (or pass
 # --allow-missing to publish without them).
@@ -29,7 +34,7 @@
 #
 #     gh workflow run update.yml -f full=true
 #
-# usage: scripts/rebuild_seasons.sh [--rotations] [--hustle] [--allow-missing] [--dry-run] SEASON...
+# usage: scripts/rebuild_seasons.sh [--rotations] [--hustle] [--game-hustle] [--allow-missing] [--dry-run] SEASON...
 # needs the Spaces credentials and AWS_ENDPOINT_URL (mise.local.toml)
 
 set -euo pipefail
@@ -40,12 +45,14 @@ UPLOAD=(--acl public-read --cache-control "public, max-age=0, must-revalidate, s
 
 rotations=false
 hustle=false
+game_hustle=false
 allow_missing=false
 dry_run=false
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --rotations) rotations=true ;;
     --hustle) hustle=true ;;
+    --game-hustle) game_hustle=true ;;
     --allow-missing) allow_missing=true ;;
     --dry-run) dry_run=true ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -53,7 +60,7 @@ while [[ "${1:-}" == --* ]]; do
   shift
 done
 if [ $# -eq 0 ]; then
-  echo "usage: $0 [--rotations] [--hustle] [--allow-missing] [--dry-run] SEASON..." >&2
+  echo "usage: $0 [--rotations] [--hustle] [--game-hustle] [--allow-missing] [--dry-run] SEASON..." >&2
   exit 2
 fi
 
@@ -260,6 +267,13 @@ for season in "$@"; do
     step "rebuilding the stats with the play-by-play" \
       uv run python -m pipeline.stats --out "$out" --season "$season" --no-fetch
   fi
+  if $game_hustle; then
+    # the bucket's saved games came with the saved responses
+    echo "  fetching the game hustle stats: $(saved_games "$out/$raw/hustle") games saved (progress: tail -f $log)"
+    step "fetching the game hustle stats" \
+      uv run python -m pipeline.game_hustle --out "$out" --season "$season"
+    echo "    $(saved_games "$out/$raw/hustle") games saved"
+  fi
   step "checking integrity" uv run python -m pipeline.catalog --out "$out" --check
 
   key="nba/stats/team_game_logs/season=$season/data.parquet"
@@ -290,6 +304,15 @@ for season in "$@"; do
       upload cp "$out/$k" "s3://$BUCKET/$k"
     else
       echo "    no hustle stats for $season"
+    fi
+  fi
+  if $game_hustle; then
+    upload sync "$out/$raw/hustle/" "s3://$BUCKET/$raw/hustle/"
+    k="nba/stats/player_game_hustle_stats/season=$season/data.parquet"
+    if [ -e "$out/$k" ]; then
+      upload cp "$out/$k" "s3://$BUCKET/$k"
+    else
+      echo "    no game hustle stats for $season"
     fi
   fi
   upload cp "$out/$key" "s3://$BUCKET/$key"

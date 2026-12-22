@@ -166,6 +166,7 @@ ORDER BY ppg DESC LIMIT 10;
 |------|------|-------------|
 | `team_game_logs`, `player_game_logs`, `player_season_stats`, `team_seasons`, `player_seasons`, `games` | view | Every season of each `nba/stats/` dataset |
 | `player_hustle_stats` | view | Players' season hustle stats (charges drawn, deflections, screen assists, box-outs, loose balls, contested shots), from 2016 |
+| `player_game_hustle_stats` | view | The same for each game, from 2016 |
 | `schedule` | view | Every game on the schedule, played or not |
 | `rosters_daily` | view | Every team's roster as of each day fetched, from 2027 |
 | `game_rotations`, `game_events`, `player_game_status` | view | Each game's player stints, play-by-play, and every player in its box score (and, from November 5, 2026, its inactive players) with why they didn't play, for seasons with play-by-play |
@@ -243,7 +244,8 @@ they've played.
 ## v2 NBA Stats Data (`nba/stats/`)
 
 Built by `pipeline/stats.py` from stats.nba.com, except `game_rotations`,
-`game_events` and `player_game_status` (`pipeline/rotations.py`, below). Each run refetches the whole current
+`game_events` and `player_game_status` (`pipeline/rotations.py`, below) and
+`player_game_hustle_stats` (`pipeline/game_hustle.py`). Each run refetches the whole current
 season (14 requests, plus 1 for `schedule` and, from 2016, 2 for
 `player_hustle_stats`), so stat corrections the NBA makes after games are
 picked up. Raw responses are kept at
@@ -566,6 +568,37 @@ JOIN players p USING (player_id)
 JOIN team_seasons t USING (season, team_id)
 WHERE s.season = 2027 AND t.nba_abbrev = 'BOS' AND NOT s.played
 GROUP BY ALL ORDER BY games DESC;
+```
+
+### `player_game_hustle_stats/season=<season>/data.parquet`
+
+One row per player per game: the NBA's hustle box score
+(`boxscorehustlev2`), built by `pipeline/game_hustle.py`, one request a
+game, from the 2016 playoffs on. The same columns as `player_hustle_stats`,
+which has the season totals. Only players who got on the floor are listed.
+Games the NBA didn't track have no rows: All-Star games, the 2015-16
+regular season, and occasionally another game (the build counts them). A
+game's rows appear when the NBA publishes them, usually the night of the
+game; the full runs refetch the last two days' games in case it was late.
+
+The players' stats add up to the team's in the box score, so summing by
+`(game_id, team_id)` gives exact team totals. In the 24 games checked
+against `game_events`, each team's `charges_drawn` equals the other team's
+charge fouls (`sub_type = 'Offensive Charge'`).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| season, game_id, player_id | | Key: `(game_id, player_id)` |
+| team_id | VARCHAR | The player's team in the game |
+| contested_shots, ..., box_outs | INTEGER | As in `player_hustle_stats` |
+
+```sql
+-- a team's charges drawn per game this season
+SELECT h.game_id, sum(h.charges_drawn) AS charges
+FROM player_game_hustle_stats h
+JOIN team_seasons t USING (season, team_id)
+WHERE h.season = 2027 AND t.nba_abbrev = 'NYK'
+GROUP BY ALL ORDER BY h.game_id;
 ```
 
 ### `injury_report/season=<season>/data.parquet`

@@ -1146,6 +1146,8 @@ def fetch_season(
     budget: float | None = None,
     workers: int = WORKERS,
     recent: timedelta | None = RECENT,
+    path: Callable[[Path, int, str], Path] | None = None,
+    label: str = "rotations",
 ) -> FetchResult:
     """
     Fetch the games in `games` that aren't saved or are within `recent`
@@ -1155,12 +1157,14 @@ def fetch_season(
     have failed, pause and carry on (see PAUSES); a pause that wouldn't fit
     in the budget, or one after the last, stops the run. Games that failed
     are tried again after RETRY_PAUSE, if the run got through every game
-    and has time
+    and has time. `path` is where a game is saved (raw_path by default),
+    and `label` starts each line it prints
     """
+    path = path or raw_path
     todo = [
         g
         for g, d in sorted(games, key=lambda g: (g[1], g[0]), reverse=True)
-        if not raw_path(outdir, season, g).is_file()
+        if not path(outdir, season, g).is_file()
         or (recent is not None and d >= today - recent)
     ]
     start = clock()
@@ -1176,10 +1180,10 @@ def fetch_season(
         for future in done:
             game_id = pending.pop(future)
             try:
-                stats.write_raw(raw_path(outdir, season, game_id), future.result())
+                stats.write_raw(path(outdir, season, game_id), future.result())
             # network errors, 500s (an empty body isn't JSON), bad responses
             except (OSError, ValueError, TypeError, KeyError) as e:
-                print(f"rotations: {game_id} failed: {e!r}")
+                print(f"{label}: {game_id} failed: {e!r}")
                 failed.append(game_id)
                 window.append(True)
                 continue
@@ -1188,7 +1192,7 @@ def fetch_season(
                 pauses = 0
             result.fetched += 1
             if result.fetched % 100 == 0:
-                print(f"rotations: fetched {result.fetched} of {len(todo)} games")
+                print(f"{label}: fetched {result.fetched} of {len(todo)} games")
 
     def throttled() -> bool:
         return len(window) >= MIN_WINDOW and sum(window) >= THROTTLED * len(window)
@@ -1206,17 +1210,17 @@ def fetch_season(
                 if pause is None or (
                     budget is not None and clock() - start + pause > budget
                 ):
-                    print(f"rotations: {failures}; stopping")
+                    print(f"{label}: {failures}; stopping")
                     result.left += games[i:]
                     result.stopped = True
                     complete = False
                     break
-                print(f"rotations: {failures}; pausing {pause // 60} minutes")
+                print(f"{label}: {failures}; pausing {pause // 60} minutes")
                 sleep(pause)
                 pauses += 1
                 window.clear()
             if budget is not None and clock() - start > budget:
-                print(f"rotations: out of time, leaving {len(games) - i} games")
+                print(f"{label}: out of time, leaving {len(games) - i} games")
                 result.left += games[i:]
                 complete = False
                 break
@@ -1236,8 +1240,7 @@ def fetch_season(
             retry = failed.copy()
             failed.clear()
             print(
-                f"rotations: retrying {len(retry)} failed games "
-                f"in {RETRY_PAUSE} seconds"
+                f"{label}: retrying {len(retry)} failed games in {RETRY_PAUSE} seconds"
             )
             sleep(RETRY_PAUSE)
             window.clear()
@@ -1247,8 +1250,7 @@ def fetch_season(
         # don't wait for requests still in flight after an interrupt
         executor.shutdown(wait=False, cancel_futures=True)
     print(
-        f"rotations: fetched {result.fetched} games for {season}, "
-        f"{len(result.left)} left"
+        f"{label}: fetched {result.fetched} games for {season}, {len(result.left)} left"
     )
     return result
 
