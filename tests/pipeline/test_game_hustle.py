@@ -46,7 +46,15 @@ def write_parquet(outdir, dataset, sql, season=2026):
     duckdb.default_connection().sql(sql).write_parquet(str(path))
 
 
-def write_lookups(outdir, games=(GAME, "0022500002"), players=(1, 2, 21)):
+def bench(first):
+    """players with no hustle stats, to make a team of five"""
+    return [player(p) for p in range(first, first + 3)]
+
+
+PLAYERS = (1, 2, 3, 4, 5, 21, 22, 23, 24, 25)
+
+
+def write_lookups(outdir, games=(GAME, "0022500002"), players=PLAYERS):
     write_parquet(
         outdir,
         "games",
@@ -98,22 +106,35 @@ def test_build(tmp_path, capsys):
         tmp_path,
         GAME,
         response(
-            team(BOS, [player(1, charges_drawn=2, deflections=3), player(2)]),
-            team(NYK, [player(21, box_outs=4), player(99)]),
+            team(
+                BOS, [player(1, charges_drawn=2, deflections=3), player(2), *bench(3)]
+            ),
+            team(NYK, [player(21, box_outs=4), player(99), *bench(22)]),
         ),
     )
     save(tmp_path, "0022500002", PLACEHOLDER)
+    # one team's players and not the other's (0011600055)
+    save(
+        tmp_path,
+        "0022500004",
+        response(team(BOS, [player(1), *bench(3)]), team(0, []), "0022500004"),
+    )
     # fetched before pipeline.stats has it in games
     save(
         tmp_path,
         "0022500003",
-        response(team(BOS, [player(1)]), team(NYK, [player(21)]), "0022500003"),
+        response(
+            team(BOS, [player(1), player(2), *bench(3)]),
+            team(NYK, [player(21), *bench(22), player(25)]),
+            "0022500003",
+        ),
     )
     assert game_hustle.build_season(tmp_path, 2026)
     rows, types = read(tmp_path)
     by_player = {r["player_id"]: r for r in rows}
     # player 99 isn't in player_seasons
-    assert sorted(by_player) == ["1", "2", "21"]
+    assert sorted(by_player) == sorted(str(p) for p in PLAYERS if p != 25)
+    assert {r["game_id"] for r in rows} == {GAME}
     a = by_player["1"]
     assert (a["season"], a["game_id"], a["team_id"]) == (2026, GAME, str(BOS))
     assert (a["charges_drawn"], a["deflections"], a["box_outs"]) == (2, 3, 0)
@@ -123,7 +144,7 @@ def test_build(tmp_path, capsys):
     assert types["season"] == "INTEGER"
     assert set(game_hustle.COLUMNS.values()) <= set(types)
     out = capsys.readouterr().out
-    assert "1 games have no hustle stats" in out
+    assert "2 games have no hustle stats" in out
     assert "holding back ['0022500003']" in out
     assert "('0022500001', '99')" in out
 

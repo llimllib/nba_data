@@ -21,7 +21,9 @@ are fetched (pipeline.stats.HUSTLE_FIRST_SEASON), and never All-Star games.
 A game the NBA didn't track, or hasn't published yet, comes back as a
 placeholder (team 0, one player 0), which is saved and has no rows; the
 full runs refetch the last RECENT days' games, so one fetched too soon is
-filled in.
+filled in. A few preseason games have one team's players and not the
+other's (0011600055: two Nets and no Celtics); a game without at least
+MIN_PLAYERS players a side has no rows either.
 
 Players who aren't in player_seasons, and games that aren't in games yet,
 are left out (and listed), so they can't fail the integrity check; each
@@ -36,7 +38,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import pyarrow as pa
-from nba_api.stats.endpoints import BoxScoreHustleV2
+from nba_api.stats.library.http import NBAStatsHTTP
 
 from . import rotations, stats
 from .catalog import URL
@@ -44,6 +46,8 @@ from .seasons import current_season, today_eastern
 
 NAME = "player_game_hustle_stats"
 KEYS = ["game_id", "player_id"]
+# players a side in a game that was tracked
+MIN_PLAYERS = 5
 
 # the response's statistics -> our columns, the names player_hustle_stats
 # (the NBA's season endpoint) uses
@@ -99,6 +103,24 @@ def check(data: dict) -> None:
             raise TypeError(f"unexpected hustle box score: {str(data)[:500]}")
 
 
+class BoxScoreHustleV2:
+    """
+    boxscorehustlev2's JSON. nba_api's endpoint class parses the response
+    as it's fetched, and raises on a partial one (a team with no
+    statistics), so this skips the parsing
+    """
+
+    def __init__(self, game_id: str, timeout: int):
+        self.response = NBAStatsHTTP().send_api_request(
+            endpoint="boxscorehustlev2",
+            parameters={"GameID": game_id},
+            timeout=timeout,
+        )
+
+    def get_dict(self) -> dict:
+        return self.response.get_dict()
+
+
 def fetch_game(game_id: str, sleep=time.sleep) -> dict:
     return stats.fetch(
         BoxScoreHustleV2,
@@ -126,8 +148,12 @@ def build_season(outdir: Path, season: int, url: str = URL) -> bool:
         game_id = path.name.removesuffix(".json.gz")
         data = stats.read_raw(path)
         check(data)
-        sides = [t for t in teams(data) if t["teamId"]]
-        if not sides:
+        sides = teams(data)
+        if not all(
+            t["teamId"]
+            and len([p for p in t["players"] if p["personId"]]) >= MIN_PLAYERS
+            for t in sides
+        ):
             untracked += 1
             continue
         if game_id not in games:
