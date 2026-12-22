@@ -52,11 +52,18 @@ give each team's Cup group, for team_seasons, and are optional as well:
 
     nba/raw/stats/<season>/cup_standings.json.gz
 
+From 2016, the hustle stats (charges drawn, deflections, screen assists,
+box-outs, loose balls, contested shots; one request per season type, every
+run) are kept as well, and are optional too:
+
+    nba/raw/stats/<season>/player_hustle_<season_type>.json.gz
+
 and these are built from them, one file per season:
 
     nba/stats/team_game_logs/season=<season>/data.parquet  (and team_oreb, from game_events)
     nba/stats/player_game_logs/season=<season>/data.parquet
     nba/stats/player_season_stats/season=<season>/data.parquet
+    nba/stats/player_hustle_stats/season=<season>/data.parquet
     nba/stats/{team_seasons,player_seasons,games}/season=<season>/data.parquet  (lookups)
     nba/stats/schedule/season=<season>/data.parquet
     nba/stats/rosters_daily/season=<season>/data.parquet
@@ -102,6 +109,7 @@ from nba_api.stats.endpoints import (
     LeagueDashPlayerBioStats,
     LeagueDashPlayerPtShot,
     LeagueDashPlayerStats,
+    LeagueHustleStatsPlayer,
     LeagueStandingsV3,
     PlayerGameLogs,
     ScheduleLeagueV2,
@@ -167,6 +175,12 @@ CUP_FIRST_SEASON = 2024
 # six groups (East Group A to West Group C) of five teams
 CUP_GROUPS = 6
 
+HUSTLE = "player_hustle_stats"
+# The first season of each season type with hustle stats: tracking started
+# in the 2016 playoffs. The 2015-16 regular season's response has only 147
+# players and 11 charges drawn, so it isn't fetched
+HUSTLE_FIRST_SEASON = {"regular_season": 2017, "playoffs": 2016}
+
 # The team game logs, which games is built from, can list a game hours after
 # it ends: up to about 4 hours after a late West Coast game. Other datasets
 # hold back their rows for it until then; a game that's final in the
@@ -193,6 +207,7 @@ KEYS = {
     "team_game_logs": ["game_id", "team_id"],
     "player_game_logs": ["game_id", "player_id"],
     "player_season_stats": ["season_type", "player_id"],
+    HUSTLE: ["season_type", "player_id"],
 }
 
 
@@ -292,6 +307,28 @@ def fetch_season(
 ) -> None:
     for name, (endpoint, kwargs) in requests(season).items():
         write_raw(raw_path(outdir, season, name), fetch(endpoint, kwargs))
+        print(f"stats: fetched {name}")
+
+
+def hustle_requests(season: int) -> dict[str, dict]:
+    """the hustle stats requests for a season, if it has any: name -> arguments"""
+    return {
+        f"player_hustle_{name}": {
+            "league_id_nullable": "00",
+            "season": season_string(season),
+            "season_type_all_star": season_type,
+            "per_mode_time": "Totals",
+        }
+        for name, season_type in SEASON_TYPES.items()
+        if season >= HUSTLE_FIRST_SEASON[name]
+    }
+
+
+def fetch_hustle(outdir: Path, season: int, fetch: Callable[..., dict] = fetch) -> None:
+    for name, kwargs in hustle_requests(season).items():
+        write_raw(
+            raw_path(outdir, season, name), fetch(LeagueHustleStatsPlayer, kwargs)
+        )
         print(f"stats: fetched {name}")
 
 
@@ -597,6 +634,12 @@ COUNTS = {
     "fta", "oreb", "dreb", "reb", "ast", "tov", "stl", "blk", "blka", "pf", "pfd",
     # defense
     "opp_pts_off_tov", "opp_pts_2nd_chance", "opp_pts_fb", "opp_pts_paint",
+    # hustle
+    "contested_shots", "contested_shots_2pt", "contested_shots_3pt",
+    "deflections", "charges_drawn", "screen_assists", "screen_ast_pts",
+    "off_loose_balls_recovered", "def_loose_balls_recovered",
+    "loose_balls_recovered", "off_boxouts", "def_boxouts",
+    "box_out_player_team_rebs", "box_out_player_rebs", "box_outs",
     # bio
     "player_height_inches", "player_weight", "draft_year", "draft_round",
     "draft_number",
@@ -998,6 +1041,61 @@ def build_player_season_stats(con: duckdb.DuckDBPyConnection, season: int) -> No
     )
 
 
+def build_hustle_stats(
+    con: duckdb.DuckDBPyConnection, outdir: Path, season: int
+) -> None:
+    """
+    Load `player_hustle_stats`, a row per player per season type, from the
+    saved hustle responses; empty if there are none (before 2016). They're
+    fetched after the game logs, so a player or team that's in them and not
+    in the lookups yet (a debut in between) waits for the next run
+    """
+    parts = []
+    for name in SEASON_TYPES:
+        path = raw_path(outdir, season, f"player_hustle_{name}")
+        if not path.is_file():
+            continue
+        table = f"hustle_{name}"
+        load_raw(con, path, table)
+        if not count(con, table):
+            continue
+        one_row_per_player(con, table)
+        # gp, as in player_season_stats
+        rest = [
+            e.removesuffix(" AS g") + " AS gp" if e.endswith(" AS g") else e
+            for e in normalized(con, table, {"player_id"})
+        ]
+        parts.append(
+            f"""
+            SELECT {season}::INTEGER AS season, '{name}' AS season_type,
+                player_id::VARCHAR AS player_id, {", ".join(rest)}
+            FROM {table}
+            """
+        )
+    query = (
+        " UNION ALL BY NAME ".join(parts)
+        if parts
+        else "SELECT NULL::INTEGER AS season, NULL AS season_type, NULL AS player_id, "
+        "NULL::VARCHAR AS team_id WHERE false"
+    )
+    con.execute(
+        f"CREATE OR REPLACE TABLE {HUSTLE} AS {query} ORDER BY season_type, player_id"
+    )
+    unknown = (
+        "player_id NOT IN (SELECT player_id FROM player_seasons) "
+        "OR team_id NOT IN (SELECT team_id FROM team_seasons)"
+    )
+    waiting = con.execute(
+        f"SELECT season_type, player_id, team_id FROM {HUSTLE} WHERE {unknown}"
+    ).fetchall()
+    if waiting:
+        print(
+            f"stats: holding back {HUSTLE} for {waiting[:5]} "
+            f"({len(waiting)} rows), not in the game logs yet"
+        )
+        con.execute(f"DELETE FROM {HUSTLE} WHERE {unknown}")
+
+
 def build_rosters_daily(
     con: duckdb.DuckDBPyConnection, outdir: Path, season: int
 ) -> None:
@@ -1118,6 +1216,8 @@ def build_season(
         "player_game_logs": build_player_game_logs,
         "player_season_stats": build_player_season_stats,
         **lookups.BUILDERS,
+        # after the lookups, which it's checked against
+        HUSTLE: lambda con, season: build_hustle_stats(con, outdir, season),
     }
     for dataset, build in builders.items():
         build(con, season)
@@ -1206,6 +1306,7 @@ def main(argv: list[str] | None = None) -> None:
             fetch_schedule(args.out, season)
             fetch_standings(args.out, season)
             fetch_cup_standings(args.out, season)
+            fetch_hustle(args.out, season)
             if not args.no_rosters:
                 fetch_rosters(args.out, season)
             fetched = datetime.now(UTC)

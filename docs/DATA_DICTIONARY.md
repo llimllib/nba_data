@@ -165,6 +165,7 @@ ORDER BY ppg DESC LIMIT 10;
 | Name | Type | Description |
 |------|------|-------------|
 | `team_game_logs`, `player_game_logs`, `player_season_stats`, `team_seasons`, `player_seasons`, `games` | view | Every season of each `nba/stats/` dataset |
+| `player_hustle_stats` | view | Players' season hustle stats (charges drawn, deflections, screen assists, box-outs, loose balls, contested shots), from 2016 |
 | `schedule` | view | Every game on the schedule, played or not |
 | `rosters_daily` | view | Every team's roster as of each day fetched, from 2027 |
 | `game_rotations`, `game_events`, `player_game_status` | view | Each game's player stints, play-by-play, and every player in its box score (and, from November 5, 2026, its inactive players) with why they didn't play, for seasons with play-by-play |
@@ -243,8 +244,9 @@ they've played.
 
 Built by `pipeline/stats.py` from stats.nba.com, except `game_rotations`,
 `game_events` and `player_game_status` (`pipeline/rotations.py`, below). Each run refetches the whole current
-season (14 requests, plus 1 for `schedule`), so stat corrections the NBA makes after
-games are picked up. Raw responses are kept at
+season (14 requests, plus 1 for `schedule` and, from 2016, 2 for
+`player_hustle_stats`), so stat corrections the NBA makes after games are
+picked up. Raw responses are kept at
 `nba/raw/stats/<season>/<request>.json.gz`. Team rosters (30 requests, for
 `player_seasons` and `rosters_daily`) are refetched once a day, into
 `nba/raw/stats/<season>/team_rosters.json.gz`, and each day's are kept at
@@ -350,6 +352,44 @@ views compute `def_ws` from `def_ws_raw` when it's present.
 | college, country | VARCHAR | Bio |
 | draft_year, draft_round, draft_number | INTEGER | Bio; NULL if undrafted |
 
+### `player_hustle_stats/season=<season>/data.parquet`
+
+One row per player per `season_type` (`regular_season` or `playoffs`):
+season **totals** of the NBA's hustle stats (`leaguehustlestatsplayer`),
+counted by its tracking crew rather than from the play-by-play. Tracking
+started in the 2016 playoffs, so 2016 has playoffs only (the 2015-16
+regular season's response covers 147 players and has 11 charges drawn, so
+it isn't fetched). A player traded mid-season has one row; `team_id` is
+their current team. For per-game values divide by `gp`; there are no
+per-mode views.
+
+This is the only place to get **charges drawn**: `game_events` has every
+charge (`sub_type = 'Offensive Charge'`), but only the player called for
+it. In 2027 the two agree to within 2 charges for every team (254 here, 250
+in `game_events`, through December 21).
+
+The hustle stats are fetched after the game logs, so a player in them who
+isn't in `player_seasons` yet (one who debuted in between) is held back
+until the next run.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| season, season_type, player_id | | Key: `(season, season_type, player_id)` |
+| team_id | VARCHAR | The player's current team |
+| age | DOUBLE | |
+| gp | INTEGER | Games played (the NBA's `G`) |
+| min | DOUBLE | Total minutes |
+| contested_shots, contested_shots_2pt, contested_shots_3pt | INTEGER | Shots contested on defense |
+| deflections | INTEGER | Passes or dribbles deflected |
+| charges_drawn | INTEGER | Offensive fouls drawn by taking a charge |
+| screen_assists, screen_ast_pts | INTEGER | Screens that led directly to a made basket, and the points those baskets scored |
+| off_loose_balls_recovered, def_loose_balls_recovered, loose_balls_recovered | INTEGER | Loose balls recovered, by side of the ball |
+| pct_loose_balls_recovered_off, pct_loose_balls_recovered_def | DOUBLE | Share of the player's recoveries on each side (0-1) |
+| off_boxouts, def_boxouts, box_outs | INTEGER | Box-outs, by side of the ball |
+| box_out_player_team_rebs, box_out_player_rebs | INTEGER | Box-outs after which the player's team, or the player, got the rebound |
+| pct_box_outs_off, pct_box_outs_def | DOUBLE | Share of the player's box-outs on each side (0-1) |
+| pct_box_outs_team_reb, pct_box_outs_reb | DOUBLE | Share of the player's box-outs after which the team, or the player, got the rebound (0-1) |
+
 ### `game_rotations/season=<season>/data.parquet`
 
 One row per player stint: each time a player checked in and out of a game,
@@ -431,7 +471,7 @@ only by scoring plays on that same tick: in 2026-2027, that's 655 of
 | person_id | VARCHAR | Who did it: usually a player (with the id `player_game_logs` uses), but the coach for a coach's technical or ejection, and an unexplained small number for instant replays. Null for team actions |
 | action_type | VARCHAR | `Made Shot`, `Missed Shot`, `Free Throw`, `Rebound`, `Foul`, `Turnover`, `Substitution`, `Timeout`, `Jump Ball`, `Violation`, `Ejection`, `Instant Replay`, `Heave`, `period`. Steals and blocks have none (the NBA leaves it empty): their `description` has `STEAL` or `BLOCK` |
 | sub_type | VARCHAR | The kind of action: the shot type, the foul type (`Shooting`, `Personal`, `Offensive Charge`, `Technical`, ...), the turnover type, `start` or `end` for periods |
-| description | VARCHAR | The NBA's text, which has what other columns don't: who assisted, who drew a foul or got the steal, the referee, foul counts (`P2.T3`: the player's second foul, the team's third of the period) |
+| description | VARCHAR | The NBA's text, which has what other columns don't: who assisted or got the steal, the referee, foul counts (`P2.T3`: the player's second foul, the team's third of the period) |
 | shot_result | VARCHAR | `Made` or `Missed`, for shots and free throws (the NBA leaves free throws' empty; here it's from the description, as the score is) |
 | is_field_goal | BOOLEAN | Whether it's a shot from the field |
 | shot_value, shot_distance, x, y | INTEGER | For shots from the field: 2 or 3, the distance in feet, and the location (the NBA's `xLegacy` and `yLegacy`, in tenths of a foot from the basket) |

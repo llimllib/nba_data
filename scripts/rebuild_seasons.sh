@@ -10,6 +10,10 @@
 # doesn't have) and publishes it with game_events, game_rotations and
 # player_game_status. That's the whole play-by-play backfill of a season: a
 # few hours, ~2,700 requests.
+# With --hustle, it fetches the season's hustle stats (pipeline.stats; one
+# request per season type, 2016 on) and publishes them with
+# player_hustle_stats.
+#
 # If stats.nba.com keeps failing, or any games are still missing at the end,
 # it stops before uploading; run it again to fetch the rest (or pass
 # --allow-missing to publish without them).
@@ -25,7 +29,7 @@
 #
 #     gh workflow run update.yml -f full=true
 #
-# usage: scripts/rebuild_seasons.sh [--rotations] [--allow-missing] [--dry-run] SEASON...
+# usage: scripts/rebuild_seasons.sh [--rotations] [--hustle] [--allow-missing] [--dry-run] SEASON...
 # needs the Spaces credentials and AWS_ENDPOINT_URL (mise.local.toml)
 
 set -euo pipefail
@@ -35,11 +39,13 @@ URL=https://basketball-data.billmill.org
 UPLOAD=(--acl public-read --cache-control "public, max-age=0, must-revalidate, s-maxage=3600" --no-progress)
 
 rotations=false
+hustle=false
 allow_missing=false
 dry_run=false
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --rotations) rotations=true ;;
+    --hustle) hustle=true ;;
     --allow-missing) allow_missing=true ;;
     --dry-run) dry_run=true ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -47,7 +53,7 @@ while [[ "${1:-}" == --* ]]; do
   shift
 done
 if [ $# -eq 0 ]; then
-  echo "usage: $0 [--rotations] [--allow-missing] [--dry-run] SEASON..." >&2
+  echo "usage: $0 [--rotations] [--hustle] [--allow-missing] [--dry-run] SEASON..." >&2
   exit 2
 fi
 
@@ -229,6 +235,11 @@ for season in "$@"; do
   raw="nba/raw/stats/$season"
   step "downloading the saved responses" \
     aws s3 sync "s3://$BUCKET/$raw/" "$out/$raw/" --exclude 'playbyplay/*' --no-progress
+  if $hustle; then
+    step "fetching the hustle stats" uv run python -c \
+      'import sys; from pathlib import Path; from pipeline import stats; stats.fetch_hustle(Path(sys.argv[1]), int(sys.argv[2]))' \
+      "$out" "$season"
+  fi
   # builds the lookups and game logs pipeline.rotations reads
   step "building the stats" uv run python -m pipeline.stats --out "$out" --season "$season" --no-fetch
   if $rotations; then
@@ -267,6 +278,19 @@ for season in "$@"; do
       k="nba/stats/$dataset/season=$season/data.parquet"
       upload cp "$out/$k" "s3://$BUCKET/$k"
     done
+  fi
+  if $hustle; then
+    for f in "$out/$raw"/player_hustle_*.json.gz; do
+      if [ -e "$f" ]; then
+        upload cp "$f" "s3://$BUCKET/$raw/$(basename "$f")"
+      fi
+    done
+    k="nba/stats/player_hustle_stats/season=$season/data.parquet"
+    if [ -e "$out/$k" ]; then
+      upload cp "$out/$k" "s3://$BUCKET/$k"
+    else
+      echo "    no hustle stats for $season"
+    fi
   fi
   upload cp "$out/$key" "s3://$BUCKET/$key"
   # published: everything in it is in the bucket now. A dry run keeps it,

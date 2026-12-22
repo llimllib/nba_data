@@ -165,6 +165,17 @@ def season_stats(players=(1, 2)):
     return {m: response(headers[m], r) for m, r in rows.items()}
 
 
+HUSTLE = ["PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "TEAM_ABBREVIATION", "AGE"]
+HUSTLE += ["G", "MIN", "DEFLECTIONS", "CHARGES_DRAWN", "PCT_BOX_OUTS_OFF"]
+
+
+def hustle(players=(1, 2)):
+    # counts sent as floats, as other responses do
+    return response(
+        HUSTLE, [[p, "A", BOS, "BOS", 25.0, 10, 300.5, 20.0, p, 0.25] for p in players]
+    )
+
+
 def write_raw(outdir, season=2026, empty=False, **overrides):
     """
     write every raw response for a season; overrides replace by name. With
@@ -186,6 +197,8 @@ def write_raw(outdir, season=2026, empty=False, **overrides):
     for name, players in (("regular_season", (1, 2)), ("playoffs", (1,))):
         for m, resp in season_stats(players).items():
             raw[f"player_stats_{name}_{m}"] = resp
+    raw["player_hustle_regular_season"] = hustle()
+    raw["player_hustle_playoffs"] = hustle(())
     raw |= overrides
     if empty:
         for data in raw.values():
@@ -384,6 +397,73 @@ def test_player_season_stats(tmp_path):
         "player_last_team_abbreviation",
     ):
         assert dropped not in t
+
+
+def test_hustle_requests():
+    assert stats.hustle_requests(2015) == {}
+    # tracking started in the 2016 playoffs
+    assert list(stats.hustle_requests(2016)) == ["player_hustle_playoffs"]
+    reqs = stats.hustle_requests(2026)
+    assert list(reqs) == ["player_hustle_regular_season", "player_hustle_playoffs"]
+    assert reqs["player_hustle_regular_season"] == {
+        "league_id_nullable": "00",
+        "season": "2025-26",
+        "season_type_all_star": "Regular Season",
+        "per_mode_time": "Totals",
+    }
+
+
+def test_fetch_hustle(tmp_path):
+    seen = []
+
+    def fake_fetch(endpoint, kwargs):
+        seen.append((endpoint, kwargs["season_type_all_star"]))
+        return hustle()
+
+    stats.fetch_hustle(tmp_path, 2026, fetch=fake_fetch)
+    assert seen == [
+        (stats.LeagueHustleStatsPlayer, "Regular Season"),
+        (stats.LeagueHustleStatsPlayer, "Playoffs"),
+    ]
+    assert stats.raw_path(tmp_path, 2026, "player_hustle_playoffs").is_file()
+
+
+def test_player_hustle_stats(tmp_path):
+    write_raw(tmp_path)
+    assert stats.build_season(tmp_path, 2026)
+    rows = {(r["season_type"], r["player_id"]): r for r in read(tmp_path, stats.HUSTLE)}
+    # no playoffs yet
+    assert set(rows) == {("regular_season", "1"), ("regular_season", "2")}
+    b = rows[("regular_season", "2")]
+    assert b["season"] == 2026
+    assert b["team_id"] == str(BOS)
+    assert b["gp"] == 10
+    assert b["charges_drawn"] == 2
+    assert b["deflections"] == 20
+    assert b["pct_box_outs_off"] == 0.25
+    t = types(tmp_path, stats.HUSTLE)
+    assert t["gp"] == t["charges_drawn"] == t["deflections"] == "INTEGER"
+    assert t["min"] == t["age"] == "DOUBLE"
+    for dropped in ("g", "player_name", "team_abbreviation"):
+        assert dropped not in t
+
+
+def test_hustle_stats_wait_for_the_game_logs(tmp_path, capsys):
+    # player 3 debuted after the game logs were fetched
+    write_raw(tmp_path, player_hustle_regular_season=hustle((1, 2, 3)))
+    assert stats.build_season(tmp_path, 2026)
+    assert sorted(r["player_id"] for r in read(tmp_path, stats.HUSTLE)) == ["1", "2"]
+    assert "holding back player_hustle_stats" in capsys.readouterr().out
+
+
+def test_no_hustle_stats(tmp_path):
+    # before 2016 there are none; the rest of the season builds
+    write_raw(tmp_path)
+    for name in ("player_hustle_regular_season", "player_hustle_playoffs"):
+        stats.raw_path(tmp_path, 2026, name).unlink()
+    assert stats.build_season(tmp_path, 2026)
+    assert read(tmp_path, "player_season_stats")
+    assert not dataset_path(tmp_path / stats.OUT_DIR, stats.HUSTLE, 2026).exists()
 
 
 def test_no_types_are_bigint(tmp_path):
